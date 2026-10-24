@@ -281,8 +281,15 @@ class ProcessingEngine:
             if not remaining or time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
-        for serial in sorted(remaining):
-            logger.warning("camera SHM unavailable; skipping sensor %s", serial)
+        if remaining:
+            missing = sorted(remaining)
+            for shm in self._shms.values():
+                shm.close()
+            self._shms.clear()
+            raise RuntimeError(
+                "camera SHM unavailable for configured sensor(s): "
+                f"{', '.join(missing)}"
+            )
 
     def _worker_loop(self) -> None:
         while True:
