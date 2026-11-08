@@ -96,14 +96,17 @@ def _launch_module():
     return module
 
 
-def _camera_commands(module, serials=("DTEST",), **overrides):
+def _camera_commands(module, serials=("DTEST",), affinity=None, **overrides):
     launch = pytest.importorskip("launch")
     from launch.utilities import perform_substitutions
 
     values = {
         "sensors_root": "/root/sensors",
+        "config_path": "/tmp/system_config.yaml",
         "serials": ",".join(serials),
         "model_device": "cpu",
+        "depth_backend": "auto",
+        "artifact_root": "",
         "rate": "60.0",
         "depth_cutoff": "0.2",
         "publish_raw": "false",
@@ -126,7 +129,8 @@ def _camera_commands(module, serials=("DTEST",), **overrides):
     with patch.object(module, "_owned_serials", return_value=list(serials)), patch.object(
         module, "_serial_scoped_cleanup"
     ), patch.object(module, "get_package_prefix", return_value="/pkg/digit_sdk"), patch.object(
-        module, "_get_tactile_affinity", return_value={"camera_shm": [0]}
+        module, "_get_tactile_affinity",
+        return_value=affinity if affinity is not None else {"camera_shm": [0]},
     ):
         nodes = module.launch_setup(context)
 
@@ -149,3 +153,84 @@ def test_launch_passes_capture_flags_only_when_configured():
     )[0]
 
     assert args[args.index("--capture-fps") + 1] == "30"
+
+
+def test_launch_capture_affinity_precedes_python_startup():
+    args = _camera_commands(_launch_module())[0]
+
+    assert args[:3] == ["taskset", "-c", "0"]
+    assert args[3] == "/pkg/digit_sdk/lib/digit_sdk/camera_shm"
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_launch_publisher_affinity_precedes_imports_and_dds(configured):
+    module = _launch_module()
+    masks = {
+        "camera_shm": [0],
+        "pipeline_node": [4, 5] if configured else [],
+        "raw_publisher": [6, 7] if configured else [],
+        "surface_publisher": [8] if configured else [],
+        "pointcloud_publisher": [9] if configured else [],
+        "force_publisher": [10] if configured else [],
+    }
+    with patch.object(module, "Node") as node, patch.object(
+        module, "_sensor_config", return_value={"force": {"enable_force": True}}
+    ):
+        _camera_commands(
+            module, affinity=masks, publish_raw="true", publish_depth="true",
+            publish_pointcloud="true", publish_force="true",
+        )
+
+    assert len(node.call_args_list) == 5
+    for call in node.call_args_list:
+        cores = call.kwargs["parameters"][0]["cpu_affinity"]
+        expected = f"taskset -c {cores}" if cores else None
+        assert call.kwargs.get("prefix") == expected
+
+
+def test_launch_passes_selected_config_and_depth_backend_to_pipeline():
+    module = _launch_module()
+    launch = pytest.importorskip("launch")
+    context = launch.LaunchContext()
+    context.launch_configurations.update({
+        "sensors_root": "/root/sensors",
+        "config_path": "/tmp/system_config.yaml",
+        "serials": "DTEST",
+        "model_device": "cpu",
+        "depth_backend": "onnx",
+        "artifact_root": "",
+        "rate": "30.0",
+        "depth_cutoff": "0.1",
+        "publish_raw": "false",
+        "publish_depth": "true",
+        "publish_pointcloud": "false",
+        "publish_force": "false",
+        "color_pointcloud_with_force": "false",
+        "models_root": "/root/models",
+        "force_rate": "30.0",
+        "point_sample_mm": "0.2",
+        "shm_connect_timeout": "30.0",
+        "capture_fps": "",
+    })
+    def fake_node(**kwargs):
+        node = Mock()
+        node.node_executable = kwargs["executable"]
+        node.parameters = kwargs.get("parameters", [])
+        return node
+
+    with patch.object(module, "_owned_serials", return_value=["DTEST"]), patch.object(
+        module, "_serial_scoped_cleanup"
+    ), patch.object(module, "get_package_prefix", return_value="/pkg/digit_sdk"), patch.object(
+        module,
+        "_get_tactile_affinity",
+        return_value={"pipeline_node": [4]},
+    ) as affinity, patch.object(module, "Node", side_effect=fake_node):
+        nodes = module.launch_setup(context)
+
+    pipeline = next(
+        node
+        for node in nodes
+        if getattr(node, "node_executable", None) == "pipeline_node"
+    )
+    assert pipeline.parameters[0]["depth_backend"] == "onnx"
+    affinity.assert_called_once_with("/tmp/system_config.yaml")

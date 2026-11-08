@@ -77,6 +77,8 @@ if(BUILD_TESTING)
   ament_lint_auto_find_test_dependencies()
 
   find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_dependency_metadata test/test_dependency_metadata.py
+    TIMEOUT 30)
   ament_add_pytest_test(test_lazy_imports test/test_lazy_imports.py TIMEOUT 30
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
   ament_add_pytest_test(test_shm_protocol test/test_shm_protocol.py TIMEOUT 30

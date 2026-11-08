@@ -59,6 +59,7 @@ class ProcessingEngine:
         depth_cutoff_mm: float = 0.1,
         shm_connect_timeout: float = 10.0,
         depth_backend: str = "auto",
+        artifact_root: str | Path | None = None,
     ):
         if not serials:
             raise ValueError("at least one sensor serial is required")
@@ -82,6 +83,7 @@ class ProcessingEngine:
                 sensors_root,
                 model_device,
                 backend=depth_backend,
+                artifact_root=artifact_root,
             )
             if self._serials else None
         )

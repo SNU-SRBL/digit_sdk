@@ -29,9 +29,9 @@ from .depth import (
 from .depth_contract import validate_depth_raw_mm
 
 
-_SHARED_ONNX_NAME = "dpt_shared_encoder.onnx"
+_SHARED_ONNX_NAME = "dpt_shared_encoder_fp16.onnx"
 _SHARED_TRT_NAME = "dpt_shared_encoder_trt_fp16.engine"
-_DECODER_ONNX_NAME = "{serial}_decoder.onnx"
+_DECODER_ONNX_NAME = "{serial}_decoder_fp16.onnx"
 _DECODER_TRT_NAME = "{serial}_decoder_trt_fp16.engine"
 _ACTIVATION_NAMES = ("act0", "act1", "act2", "act3")
 
@@ -62,11 +62,12 @@ def _artifacts_present(
     kind: str,
     *,
     require_current_decoder: bool = False,
+    artifact_root=None,
 ) -> bool:
     """True when every serial has a decoder artifact and a shared encoder exists."""
     shared_name = _SHARED_TRT_NAME if kind == "engine" else _SHARED_ONNX_NAME
     decoder_name = _DECODER_TRT_NAME if kind == "engine" else _DECODER_ONNX_NAME
-    root = Path(sensors_root)
+    root = Path(artifact_root) if artifact_root is not None else Path(sensors_root)
     shared = bool(_registered_shared_artifacts(root, shared_name))
     decoders = True
     for serial in serials:
@@ -98,21 +99,21 @@ def _find_shared_artifact(sensors_root, name: str) -> Path:
     )
 
 
-def _resolve_backend(backend: str, sensors_root, serials: Sequence[str]) -> str:
+def _resolve_backend(backend: str, sensors_root, serials: Sequence[str], artifact_root=None) -> str:
     """Resolve the requested backend name, applying auto selection."""
     if backend == "auto":
         if _artifacts_present(
-            sensors_root, serials, "engine", require_current_decoder=True
+            sensors_root, serials, "engine",
+            require_current_decoder=artifact_root is None,
+            artifact_root=artifact_root,
         ):
             return "trt_fp16"
-        if _artifacts_present(
-            sensors_root, serials, "onnx", require_current_decoder=True
-        ):
-            return "onnx"
-        return "torch"
-    if backend not in ("trt_fp16", "onnx", "torch"):
+        raise FileNotFoundError(
+            "No current TensorRT FP16 DIGIT engine; run the workspace build"
+        )
+    if backend not in ("trt_fp16", "onnx", "torch", "deployment_fp16"):
         raise ValueError(
-            f"unknown depth backend {backend!r}; expected auto|trt_fp16|onnx|torch"
+            f"unknown depth backend {backend!r}; expected auto|trt_fp16|onnx|torch|deployment_fp16"
         )
     return backend
 
@@ -253,6 +254,8 @@ class OnnxDepthBackend(DepthBackend):
         serials: Sequence[str],
         sensors_root: str | Path,
         device: str | torch.device = "cuda",
+        artifact_root: str | Path | None = None,
+        deployment_fp16: bool = False,
     ):
         if not serials:
             raise ValueError("at least one sensor serial is required")
@@ -265,10 +268,20 @@ class OnnxDepthBackend(DepthBackend):
 
         root = Path(sensors_root)
         self._maximum_depth_mm = _load_depth_limits(root, serials)
-        shared = _find_shared_artifact(root, _SHARED_ONNX_NAME)
+        if deployment_fp16:
+            if artifact_root is None:
+                raise ValueError("deployment_fp16 requires a validated artifact entry")
+            artifact_dir = Path(artifact_root)
+            shared_name = "dpt_shared_encoder_fp16.onnx"
+            decoder_name = "{serial}_decoder_fp16.onnx"
+        else:
+            artifact_dir = Path(artifact_root) if artifact_root is not None else root
+            shared_name = _SHARED_ONNX_NAME
+            decoder_name = _DECODER_ONNX_NAME
+        shared = _find_shared_artifact(artifact_dir, shared_name)
         decoder_paths = {
-            serial: root / serial / "model" / "depth"
-            / _DECODER_ONNX_NAME.format(serial=serial)
+            serial: artifact_dir / serial / "model" / "depth"
+            / decoder_name.format(serial=serial)
             for serial in serials
         }
         missing = [
@@ -281,12 +294,26 @@ class OnnxDepthBackend(DepthBackend):
             )
         import onnxruntime as ort
 
-        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        self._encoder_session = ort.InferenceSession(str(shared), providers=providers)
+        options = ort.SessionOptions()
+        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        providers = ["CUDAExecutionProvider"]
+        self._encoder_session = ort.InferenceSession(
+            str(shared), sess_options=options, providers=providers
+        )
         self._decoder_sessions = {
-            serial: ort.InferenceSession(str(path), providers=providers)
+            serial: ort.InferenceSession(str(path), sess_options=options, providers=providers)
             for serial, path in decoder_paths.items()
         }
+        for session in (self._encoder_session, *self._decoder_sessions.values()):
+            session.disable_fallback()
+            if session.get_providers() != ["CUDAExecutionProvider"]:
+                raise RuntimeError(
+                    "strict DIGIT ORT requires CUDAExecutionProvider only; "
+                    f"got {session.get_providers()}"
+                )
+            if any(value.type != "tensor(float)" for value in
+                   session.get_inputs() + session.get_outputs()):
+                raise RuntimeError("DIGIT ONNX requires FP32 model interfaces")
 
     @torch.inference_mode()
     def estimate_prepared_batch_tensors(
@@ -356,6 +383,8 @@ class TrtFP16DepthBackend(DepthBackend):
         serials: Sequence[str],
         sensors_root: str | Path,
         device: str | torch.device = "cuda",
+        artifact_root: str | Path | None = None,
+        deployment_fp16: bool = False,
     ):
         if not serials:
             raise ValueError("at least one sensor serial is required")
@@ -372,9 +401,15 @@ class TrtFP16DepthBackend(DepthBackend):
         self._trt = trt
         root = Path(sensors_root)
         self._maximum_depth_mm = _load_depth_limits(root, serials)
-        shared = _find_shared_artifact(root, _SHARED_TRT_NAME)
+        if deployment_fp16:
+            if artifact_root is None:
+                raise ValueError("deployment_fp16 requires a validated artifact entry")
+            artifact_dir = Path(artifact_root)
+        else:
+            artifact_dir = Path(artifact_root) if artifact_root is not None else root
+        shared = _find_shared_artifact(artifact_dir, _SHARED_TRT_NAME)
         decoder_paths = {
-            serial: root / serial / "model" / "depth"
+            serial: artifact_dir / serial / "model" / "depth"
             / _DECODER_TRT_NAME.format(serial=serial)
             for serial in serials
         }
@@ -386,22 +421,46 @@ class TrtFP16DepthBackend(DepthBackend):
                 f"missing TensorRT engine files: {missing}; "
                 "run scripts/export_trt_fp16.py first"
             )
-        logger = trt.Logger(trt.Logger.WARNING)
+        import logging
+        class StartupLogger(trt.ILogger):
+            def __init__(self):
+                trt.ILogger.__init__(self)
+                self.oom = False
+            def log(self, severity, message):
+                self.oom = self.oom or any(token in message.lower()
+                                         for token in ("out of memory", "out_of_memory"))
+                if severity in (trt.ILogger.Severity.INTERNAL_ERROR,
+                                trt.ILogger.Severity.ERROR, trt.ILogger.Severity.WARNING):
+                    logging.getLogger(__name__).warning("TensorRT: %s", message)
+        self._startup_logger = logger = StartupLogger()
         runtime = trt.Runtime(logger)
         self._engines: Dict[str, object] = {}
         self._encoder_engine = self._deserialize(runtime, shared)
         self._engines["_shared"] = self._encoder_engine
         self._encoder_context = self._encoder_engine.create_execution_context()
+        if self._encoder_context is None:
+            if logger.oom:
+                raise torch.cuda.OutOfMemoryError("TensorRT context out of memory")
+            raise RuntimeError("DIGIT encoder context creation failed")
         self._decoder_contexts = {}
         for serial in serials:
             engine = self._deserialize(runtime, decoder_paths[serial])
             self._engines[serial] = engine
             self._decoder_contexts[serial] = engine.create_execution_context()
+            if self._decoder_contexts[serial] is None:
+                if logger.oom:
+                    raise torch.cuda.OutOfMemoryError("TensorRT context out of memory")
+                raise RuntimeError(f"DIGIT decoder context creation failed: {serial}")
 
     def _deserialize(self, runtime, path: Path):
         engine = runtime.deserialize_cuda_engine(path.read_bytes())
         if engine is None:
+            if self._startup_logger.oom:
+                raise torch.cuda.OutOfMemoryError("TensorRT deserialization out of memory")
             raise RuntimeError(f"failed to load TensorRT engine: {path}")
+        if any(engine.get_tensor_dtype(engine.get_tensor_name(i)) != self._trt.float32
+               for i in range(engine.num_io_tensors)):
+            raise RuntimeError(f"DIGIT engine requires FP32 model interfaces: {path}")
         return engine
 
     def _execute(self, context, feeds: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:

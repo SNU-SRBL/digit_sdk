@@ -2,9 +2,10 @@
 """Export the DIGIT depth encoder and per-serial decoders to TensorRT FP16.
 
 Writes one shared encoder ONNX + engine (under the first --serials entry) and
-one per-serial decoder ONNX + engine under sensors/<serial>/model/depth/.
-ONNX outputs are verified against torch (max abs diff < 1e-3) before engines
-are built.  Requires tensorrt and onnxruntime-gpu in the running Python.
+one per-serial decoder ONNX + engine under the generated output root. TRT 10
+builds FP16 engines from FP32 ONNX with FP32 I/O. TensorRT APIs without the
+FP16 builder flag are unsupported. Export validation checks ONNX structure;
+it does not require ONNX Runtime.
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
 import timm
 import torch
 from torch import nn
@@ -57,9 +57,9 @@ class _TraceableEncoder(nn.Module):
         return tuple(activations)
 
 
-def _load_base_encoder() -> _TraceableEncoder:
+def _load_base_encoder(base_weights: Path | None = None) -> _TraceableEncoder:
     encoder = _TraceableEncoder()
-    base = _resolve_base()
+    base = base_weights or _resolve_base()
     payload = torch.load(base, map_location="cpu", weights_only=True)
     state = {
         key.removeprefix("transformer_encoders."): value
@@ -111,57 +111,26 @@ def _export_onnx(module, sample_inputs, path, input_names, output_names) -> None
 
 
 def _verify_onnx(path, module, sample_inputs, input_names, output_names) -> None:
-    import onnxruntime as ort
-
-    # CPU-vs-CPU keeps both sides TF32-free so the comparison is a graph
-    # equivalence check, not a precision-policy comparison.
-    session = ort.InferenceSession(
-        str(path),
-        providers=["CPUExecutionProvider"],
-    )
-    module = module.to("cpu")
-    sample_inputs = [tensor.detach().cpu() for tensor in sample_inputs]
-    args = (
-        (tuple(sample_inputs),) if len(sample_inputs) > 1 else tuple(sample_inputs)
-    )
-    with torch.inference_mode():
-        outputs = module(*args)
-        expected = outputs if isinstance(outputs, tuple) else (outputs,)
-        feeds = {
-            name: tensor.numpy()
-            for name, tensor in zip(input_names, sample_inputs)
-        }
-        actual = session.run(None, feeds)
-    for name, ref, got in zip(output_names, expected, actual):
-        delta = float(np.abs(ref.numpy() - got).max())
-        if delta >= 1e-3:
-            raise AssertionError(
-                f"ONNX {path.name} output {name} max abs diff {delta} >= 1e-3"
-            )
-        print(f"  {name}: max abs diff {delta:.2e}")
-
-
-def _to_fp16_onnx(onnx_path: Path, fp16_path: Path) -> None:
-    """Create and validate the strongly typed FP16 graph required by TRT 11."""
+    """Validate exported graph structure without requiring optional ORT."""
     import onnx
-    from modelopt.onnx import autocast
 
-    model = autocast.convert_to_f16(onnx.load(str(onnx_path)), keep_io_types=True)
-    onnx.checker.check_model(model)
-    onnx.save(model, str(fp16_path))
-    onnx.checker.check_model(str(fp16_path))
+    onnx.checker.check_model(str(path))
+    print(f"  validated ONNX graph structure: {path}")
 
 
-def _build_engine(
-    onnx_path: Path, engine_path: Path, max_batch: int, fp16_onnx_path: Path
-) -> float:
+def _require_fp16_builder_flag(trt) -> None:
+    if not hasattr(trt.BuilderFlag, "FP16"):
+        raise RuntimeError(
+            "TensorRT FP16 builder flag is unavailable; strongly typed low-precision "
+            "conversion is unsupported"
+        )
+
+
+def _build_engine(onnx_path: Path, engine_path: Path, max_batch: int) -> float:
     import tensorrt as trt
 
-    trt11 = not hasattr(trt.BuilderFlag, "FP16")
+    _require_fp16_builder_flag(trt)
     engine_onnx = onnx_path
-    if trt11:
-        _to_fp16_onnx(onnx_path, fp16_onnx_path)
-        engine_onnx = fp16_onnx_path
 
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -172,10 +141,15 @@ def _build_engine(
         raise RuntimeError(f"ONNX parse failed for {engine_onnx}: {errors}")
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 30)
-    if not trt11:
-        if not builder.platform_has_fast_fp16:
-            raise RuntimeError("TensorRT platform does not support fast FP16")
-        config.set_flag(trt.BuilderFlag.FP16)
+    if not builder.platform_has_fast_fp16:
+        raise RuntimeError("TensorRT platform does not support fast FP16")
+    config.set_flag(trt.BuilderFlag.FP16)
+    for layer in network:
+        if layer.type in (trt.LayerType.NORMALIZATION, trt.LayerType.SOFTMAX):
+            layer.precision = trt.float32
+            for index in range(layer.num_outputs):
+                layer.set_output_type(index, trt.float32)
+    config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
     profile = builder.create_optimization_profile()
     for index in range(network.num_inputs):
         tensor = network.get_input(index)
@@ -214,14 +188,23 @@ def main(argv=None) -> int:
         default=_PACKAGE_ROOT / "sensors",
         help="sensors root (default: repo sensors/)",
     )
+    parser.add_argument("--output-root", type=Path, required=True,
+                        help="Separate generated asset directory; source models are read-only")
+    parser.add_argument("--base-weights", type=Path,
+                        help="Preserved dpt_real.p encoder checkpoint")
     args = parser.parse_args(argv)
     serials = [serial.strip() for serial in args.serials.split(",") if serial.strip()]
     if not serials:
         parser.error("--serials requires at least one serial")
-    root = args.sensors_root
+    source_root = args.sensors_root.resolve()
+    root = args.output_root.resolve()
+    if root == source_root or source_root in root.parents:
+        parser.error("--output-root must be outside the sensor source directory")
     max_batch = max(4, len(serials))
+    import tensorrt as trt
+    _require_fp16_builder_flag(trt)
 
-    encoder = _load_base_encoder()
+    encoder = _load_base_encoder(args.base_weights)
     _verify_traceable_encoder(encoder)
     sample = torch.rand(1, 3, 224, 224)
     encoder_onnx = root / serials[0] / "model" / "depth" / "dpt_shared_encoder.onnx"
@@ -244,7 +227,7 @@ def main(argv=None) -> int:
     sample_activations = [torch.rand(1, 197, 384) for _ in range(4)]
     for serial in serials:
         model_root = root / serial / "model" / "depth"
-        decoder_path = model_root / "decoder.pth"
+        decoder_path = source_root / serial / "model" / "depth" / "decoder.pth"
         if not decoder_path.is_file():
             raise FileNotFoundError(f"depth decoder missing for {serial}: {decoder_path}")
         payload = torch.load(decoder_path, map_location="cpu", weights_only=True)
@@ -271,11 +254,8 @@ def main(argv=None) -> int:
     encoder_engine = (
         root / serials[0] / "model" / "depth" / "dpt_shared_encoder_trt_fp16.engine"
     )
-    encoder_fp16 = (
-        root / serials[0] / "model" / "depth" / "dpt_shared_encoder_fp16.onnx"
-    )
     print(f"[3/3] building shared encoder TRT FP16 engine (batch 1..{max_batch})")
-    elapsed = _build_engine(encoder_onnx, encoder_engine, max_batch, encoder_fp16)
+    elapsed = _build_engine(encoder_onnx, encoder_engine, max_batch)
     print(
         f"  built in {elapsed:.1f}s -> {encoder_engine} "
         f"({encoder_engine.stat().st_size / 1e6:.1f} MB)"
@@ -285,13 +265,8 @@ def main(argv=None) -> int:
         decoder_engine = (
             root / serial / "model" / "depth" / f"{serial}_decoder_trt_fp16.engine"
         )
-        decoder_fp16 = (
-            root / serial / "model" / "depth" / f"{serial}_decoder_fp16.onnx"
-        )
         print(f"[3/3] building decoder TRT FP16 engine {serial}")
-        elapsed = _build_engine(
-            decoder_onnx, decoder_engine, max_batch, decoder_fp16
-        )
+        elapsed = _build_engine(decoder_onnx, decoder_engine, max_batch)
         print(
             f"  built in {elapsed:.1f}s -> {decoder_engine} "
             f"({decoder_engine.stat().st_size / 1e6:.1f} MB)"

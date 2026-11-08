@@ -16,6 +16,8 @@ from digit_sdk.v4l2_capture import V4L2Capture
 class Camera:
     """The camera class (synchronous, based on digit-interface pattern)."""
 
+    CORRUPT_FRAME_LIMIT = 3
+
     def __init__(
         self,
         dev_type=None,
@@ -81,6 +83,7 @@ class Camera:
         self._recovery_started_at = None
         self._recovery_reason = None
         self._recovery_failures = 0
+        self._corrupt_frames = 0
 
         # ── FPS Watchdog (gap-based, derived from configured framerate) ──
         self._wd_dt = (1.0 / self.framerate) * 1.5  # 25ms@60Hz, 50ms@30Hz
@@ -190,11 +193,12 @@ class Camera:
         """
         Get the latest image with automatic corruption detection and recovery.
 
-        Returns None if frame is corrupt and recovery was triggered.
+        Returns None for corrupt frames; sustained corruption restarts capture.
         Caller should retry on next frame.
         """
         ret, frame = self.cap.read()
         if not ret:
+            self._corrupt_frames = 0
             self._recover("read_failed")
             self._wd_slow_count = 0
             self._wd_last_time = 0.0
@@ -202,12 +206,21 @@ class Camera:
         frame_copied = frame.copy()
         now = time.monotonic()
 
-        # ── Corruption detection + immediate recovery ──
+        # Reopening discards ten warm-up frames; isolated tears need only a skip.
         if self._is_corrupt(frame_copied):
-            self._recover("corrupt_frame")
+            self._corrupt_frames += 1
+            print(
+                f"Camera {self.serial or self.device}: skipped corrupt frame "
+                f"consecutive={self._corrupt_frames} time_ns={time.time_ns()}",
+                flush=True,
+            )
+            if self._corrupt_frames >= self.CORRUPT_FRAME_LIMIT:
+                self._recover("corrupt_frame")
+                self._corrupt_frames = 0
             self._wd_slow_count = 0
-            self._wd_last_time = now
-            return None  # skip this corrupt frame, caller will retry
+            self._wd_last_time = 0.0
+            return None
+        self._corrupt_frames = 0
 
         # ── FPS Watchdog (per-frame gap) ──
         if self._wd_last_time > 0:

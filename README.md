@@ -73,11 +73,17 @@ supervision with manual real-contact support.
 
 ## Requirements
 
-- Ubuntu 22.04
-- ROS 2 Humble
-- Python 3.10 or newer
+- Ubuntu 24.04
+- ROS 2 Jazzy
+- Python 3.12 or newer
+- NumPy `>=2.5.4,<3`
 - DIGIT tactile sensors at QVGA (`320×240`); the default capture rate is 30 Hz
 - CUDA-capable GPU recommended for production depth and force estimation
+
+NumPy 2.5.4 requires Python 3.12 or newer. The supported baseline therefore
+targets Ubuntu 24.04 / ROS 2 Jazzy; the current Docker image already provides
+Python 3.12. Ubuntu 22.04 / ROS 2 Humble and Python 3.10–3.11 are not asserted
+as supported by this dependency baseline.
 
 CPU depth inference is supported for development, but the multi-sensor rate
 target is evaluated on CUDA.
@@ -100,12 +106,12 @@ checkpoints alone are insufficient: the runtime also needs a compatible Sparsh
 source checkout at `sparsh-main/` in the `digit_sdk` root (preferred) or the
 launch working directory. Install the [upstream Sparsh dependencies](https://github.com/facebookresearch/sparsh#-installation-and-setup)
 in the Python environment that runs force estimation, then fetch the force
-checkpoints:
+checkpoints. The canonical Docker TensorRT depth setup does not require a
+separate `digit_sdk[gpu]` install.
 
 ```bash
 git clone https://github.com/facebookresearch/sparsh.git sparsh-main
 python3 scripts/download_models.py
-python3 -m pip install -e ".[gpu]"
 ```
 
 The download is approximately `1.7 GB` and stores Sparsh models under

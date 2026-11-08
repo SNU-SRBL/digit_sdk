@@ -13,17 +13,14 @@ setup(
     },
     install_requires=[
         "pillow>=10.0.0",
-        "numpy==1.26.4",
+        "numpy>=2.5.4,<3",
         "opencv-contrib-python==4.14.0.94",
         "scipy>=1.13.1",
         "torch>=2.1.0",
         "torchvision>=0.16.0",
         "PyYaml>=6.0.1",
         "matplotlib>=3.9.0",
-        "ffmpeg-python",
-        "nanogui",
         "open3d>=0.17.0",
-        "scikit-learn>=1.3.0",
         "tqdm>=4.65.0",
         "pyudev>=0.24.0",
         # Force estimation dependencies (Sparsh)
@@ -34,13 +31,7 @@ setup(
         "lightning>=2.0",
         "rich>=13.0",
     ],
-    extras_require={
-        # Optional CUDA acceleration for Sparsh attention kernels
-        "gpu": [
-            "xformers>=0.0.22",
-        ],
-    },
-    python_requires=">=3.10",
+    python_requires=">=3.12",
     entry_points={
         "console_scripts": [
             "digit-annotate-contact=calibration.annotate_contact.server:main",

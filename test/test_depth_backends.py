@@ -23,6 +23,47 @@ SENSORS_ROOT = Path("sensors")
 BASELINE_NPZ = Path("/tmp/digit_baseline_frames.npz")
 
 
+def test_deployment_fails_after_trt_startup_failure_without_ort(tmp_path, monkeypatch):
+    import digit_sdk.backend as backends
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    calls = []
+
+    def trt(*args, **kwargs):
+        calls.append("trt")
+        raise RuntimeError("incompatible engine")
+
+    monkeypatch.setattr(backends, "TrtFP16DepthBackend", trt)
+    monkeypatch.setattr(backends, "OnnxDepthBackend", lambda *a, **k: pytest.fail("ORT fallback"))
+    with pytest.raises(RuntimeError, match="TensorRT FP16 startup failed"):
+        DepthEstimator(SERIALS, tmp_path, backend="deployment_fp16", artifact_root=tmp_path)
+    assert calls == ["trt"]
+
+
+def test_deployment_oom_does_not_select_ort(tmp_path, monkeypatch):
+    import digit_sdk.backend as backends
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    def oom(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("out of memory")
+
+    monkeypatch.setattr(backends, "TrtFP16DepthBackend", oom)
+    monkeypatch.setattr(backends, "OnnxDepthBackend", lambda *a, **k: pytest.fail("OOM retry"))
+    with pytest.raises(RuntimeError, match="automatic fallback disabled"):
+        DepthEstimator(SERIALS, tmp_path, backend="deployment_fp16", artifact_root=tmp_path)
+
+
+def test_auto_fails_after_trt_startup_failure_without_ort(tmp_path, monkeypatch):
+    import digit_sdk.backend as backends
+    root = _make_sensors_root(tmp_path, kind="engine")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    calls = []
+    monkeypatch.setattr(backends, "TrtFP16DepthBackend", lambda *a, **k: (calls.append("trt"), (_ for _ in ()).throw(RuntimeError("bad engine")))[1])
+    monkeypatch.setattr(backends, "OnnxDepthBackend", lambda *a, **k: pytest.fail("auto ORT fallback"))
+    with pytest.raises(RuntimeError, match="TensorRT FP16 startup failed"):
+        DepthEstimator(SERIALS, root, backend="auto")
+    assert calls == ["trt"]
+
+
 def _make_sensors_root(tmp_path, serials=SERIALS, kind=None):
     for serial in serials:
         (tmp_path / serial).mkdir(parents=True, exist_ok=True)
@@ -35,13 +76,13 @@ def _make_sensors_root(tmp_path, serials=SERIALS, kind=None):
         production_decoder.write_bytes(b"current")
         os.utime(production_decoder, ns=(1_700_000_000_000_000_000,) * 2)
         if kind in ("onnx", "engine"):
-            suffix = ".onnx" if kind == "onnx" else "_trt_fp16.engine"
+            suffix = "_fp16.onnx" if kind == "onnx" else "_trt_fp16.engine"
             artifact = model_root / f"{serial}_decoder{suffix}"
             artifact.write_bytes(b"x")
             os.utime(artifact, ns=(1_700_000_001_000_000_000,) * 2)
     if kind in ("onnx", "engine"):
         shared = (
-            "dpt_shared_encoder.onnx"
+            "dpt_shared_encoder_fp16.onnx"
             if kind == "onnx"
             else "dpt_shared_encoder_trt_fp16.engine"
         )
@@ -55,47 +96,52 @@ def test_auto_prefers_trt_engines(tmp_path):
     assert _resolve_backend("auto", root, SERIALS) == "trt_fp16"
 
 
-def test_auto_falls_back_to_onnx_without_engines(tmp_path):
+def test_auto_requires_trt_engine_even_when_onnx_exists(tmp_path):
     root = _make_sensors_root(tmp_path, kind="onnx")
     assert _artifacts_present(root, SERIALS, "onnx")
-    assert _resolve_backend("auto", root, SERIALS) == "onnx"
+    with pytest.raises(FileNotFoundError, match="TensorRT FP16"):
+        _resolve_backend("auto", root, SERIALS)
 
 
-def test_auto_skips_stale_trt_and_uses_fresh_onnx(tmp_path):
+def test_auto_rejects_stale_trt_without_onnx_fallback(tmp_path):
     root = _make_sensors_root(tmp_path, kind="engine")
-    shared_onnx = root / SERIALS[0] / "model/depth/dpt_shared_encoder.onnx"
+    shared_onnx = root / SERIALS[0] / "model/depth/dpt_shared_encoder_fp16.onnx"
     shared_onnx.write_bytes(b"x")
     for serial in SERIALS:
         model_root = root / serial / "model/depth"
-        onnx_decoder = model_root / f"{serial}_decoder.onnx"
+        onnx_decoder = model_root / f"{serial}_decoder_fp16.onnx"
         onnx_decoder.write_bytes(b"x")
         os.utime(onnx_decoder, ns=(1_700_000_002_000_000_000,) * 2)
         trt_decoder = model_root / f"{serial}_decoder_trt_fp16.engine"
         os.utime(trt_decoder, ns=(1_699_999_999_000_000_000,) * 2)
 
-    assert _resolve_backend("auto", root, SERIALS) == "onnx"
+    with pytest.raises(FileNotFoundError, match="TensorRT FP16"):
+        _resolve_backend("auto", root, SERIALS)
     assert _resolve_backend("trt_fp16", root, SERIALS) == "trt_fp16"
 
 
-def test_auto_skips_stale_onnx_and_uses_torch(tmp_path):
+def test_auto_rejects_stale_onnx_without_torch_fallback(tmp_path):
     root = _make_sensors_root(tmp_path, kind="onnx")
     for serial in SERIALS:
-        artifact = root / serial / "model/depth" / f"{serial}_decoder.onnx"
+        artifact = root / serial / "model/depth" / f"{serial}_decoder_fp16.onnx"
         os.utime(artifact, ns=(1_699_999_999_000_000_000,) * 2)
 
-    assert _resolve_backend("auto", root, SERIALS) == "torch"
+    with pytest.raises(FileNotFoundError, match="TensorRT FP16"):
+        _resolve_backend("auto", root, SERIALS)
 
 
-def test_auto_falls_back_to_torch_without_artifacts(tmp_path):
+def test_auto_rejects_missing_artifacts_without_torch_fallback(tmp_path):
     root = _make_sensors_root(tmp_path)
-    assert _resolve_backend("auto", root, SERIALS) == "torch"
+    with pytest.raises(FileNotFoundError, match="TensorRT FP16"):
+        _resolve_backend("auto", root, SERIALS)
 
 
 def test_auto_requires_every_serial_decoder_artifact(tmp_path):
     root = _make_sensors_root(tmp_path, kind="engine")
     (root / "D21273" / "model/depth" / "D21273_decoder_trt_fp16.engine").unlink()
     assert not _artifacts_present(root, SERIALS, "engine")
-    assert _resolve_backend("auto", root, SERIALS) == "torch"
+    with pytest.raises(FileNotFoundError, match="TensorRT FP16"):
+        _resolve_backend("auto", root, SERIALS)
 
 
 def test_explicit_backend_must_be_known(tmp_path):
@@ -129,11 +175,11 @@ def test_depth_estimator_delegates_torch_backend():
 
 def test_shared_artifact_resolution_and_missing_error(tmp_path):
     root = _make_sensors_root(tmp_path, kind="onnx")
-    path = _find_shared_artifact(root, "dpt_shared_encoder.onnx")
-    assert path == root / "D21119" / "model" / "depth" / "dpt_shared_encoder.onnx"
+    path = _find_shared_artifact(root, "dpt_shared_encoder_fp16.onnx")
+    assert path == root / "D21119" / "model" / "depth" / "dpt_shared_encoder_fp16.onnx"
     empty = _make_sensors_root(tmp_path / "empty", kind=None)
     with pytest.raises(FileNotFoundError):
-        _find_shared_artifact(empty, "dpt_shared_encoder.onnx")
+        _find_shared_artifact(empty, "dpt_shared_encoder_fp16.onnx")
 
 
 def test_shared_engine_resolves_for_serials_without_their_own_copy(tmp_path):

@@ -43,10 +43,10 @@ def _list_to_affinity_string(cores: List[int]) -> str:
     return ",".join(parts)
 
 
-def _get_tactile_affinity() -> dict:
+def _get_tactile_affinity(config_path: str | None = None) -> dict:
     if map_tactile_cpu_affinity is not None:
         try:
-            configured = map_tactile_cpu_affinity()
+            configured = map_tactile_cpu_affinity(config_path)
             if configured:
                 return configured
         except Exception:
@@ -135,8 +135,11 @@ def launch_setup(context, *_args, **_kwargs):
         LaunchConfiguration("shm_connect_timeout").perform(context)
     )
     capture_fps = LaunchConfiguration("capture_fps").perform(context).strip()
+    config_path = LaunchConfiguration("config_path").perform(context).strip()
+    depth_backend = LaunchConfiguration("depth_backend").perform(context).strip()
+    artifact_root = LaunchConfiguration("artifact_root").perform(context).strip()
 
-    affinity = _get_tactile_affinity()
+    affinity = _get_tactile_affinity(config_path or None)
     camera_cores = affinity.get("camera_shm", [0, 1, 2, 3])
     raw_cores = _list_to_affinity_string(
         affinity.get("raw_publisher", [6, 7, 8, 9])
@@ -161,6 +164,7 @@ def launch_setup(context, *_args, **_kwargs):
     for index, serial in enumerate(sensors):
         core = camera_cores[index] if index < len(camera_cores) else index
         camera_cmd = [
+            "taskset", "-c", str(core),
             camera_executable,
             "--serial", serial,
             "--sensors-root", sensors_root,
@@ -179,12 +183,15 @@ def launch_setup(context, *_args, **_kwargs):
         nodes.append(Node(
             package="digit_sdk",
             executable="pipeline_node",
+            prefix=f"taskset -c {pipeline_cores}" if pipeline_cores else None,
             name="pipeline_node",
             output="screen",
             parameters=[{
                 "serials": sensors,
                 "sensors_root": sensors_root,
                 "model_device": model_device,
+                "depth_backend": depth_backend,
+                "artifact_root": artifact_root,
                 "depth_cutoff": depth_cutoff,
                 "rate": rate,
                 "cpu_affinity": pipeline_cores,
@@ -196,6 +203,7 @@ def launch_setup(context, *_args, **_kwargs):
             nodes.append(Node(
                 package="digit_sdk",
                 executable="raw_publisher",
+                prefix=f"taskset -c {raw_cores}" if raw_cores else None,
                 name=f"raw_pub_{serial}",
                 output="screen",
                 parameters=[{
@@ -213,6 +221,7 @@ def launch_setup(context, *_args, **_kwargs):
             nodes.append(Node(
                 package="digit_sdk",
                 executable="force_publisher",
+                prefix=f"taskset -c {force_cores}" if force_cores else None,
                 name=f"force_pub_{serial}",
                 output="screen",
                 parameters=[{
@@ -231,17 +240,17 @@ def launch_setup(context, *_args, **_kwargs):
         if publish_pointcloud:
             surface_outputs.append(("pointcloud", False, True))
         for suffix, enable_depth, enable_pointcloud in surface_outputs:
+            output_cores = pointcloud_cores if enable_pointcloud else surface_cores
             nodes.append(Node(
                 package="digit_sdk",
                 executable="surface_publisher",
+                prefix=f"taskset -c {output_cores}" if output_cores else None,
                 name=f"surface_{suffix}_pub_{serial}",
                 output="screen",
                 parameters=[{
                     "serial": serial,
                     "rate": rate,
-                    "cpu_affinity": (
-                        pointcloud_cores if enable_pointcloud else surface_cores
-                    ),
+                    "cpu_affinity": output_cores,
                     "publish_depth": enable_depth,
                     "publish_pointcloud": enable_pointcloud,
                     "color_pointcloud_with_force": (
@@ -347,6 +356,18 @@ def generate_launch_description():
             "capture_fps",
             default_value="30.0",
             description="Camera capture FPS override; empty keeps per-sensor YAML",
+        ),
+        DeclareLaunchArgument(
+            "config_path",
+            default_value="",
+            description="Selected system config for tactile affinity",
+        ),
+        DeclareLaunchArgument("artifact_root", default_value="",
+                              description="Validated generated inference asset entry"),
+        DeclareLaunchArgument(
+            "depth_backend",
+            default_value="auto",
+            description="Depth-estimation backend passed to ProcessingEngine",
         ),
         OpaqueFunction(function=launch_setup),
     ])
