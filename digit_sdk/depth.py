@@ -359,11 +359,10 @@ def _torch_estimate_prepared_batch(
 
 
 class DepthEstimator:
-    """Batch-first production estimator with a selectable inference backend.
+    """Batch-first estimator with TensorRT production and explicit PyTorch paths.
 
-    `backend="auto"` selects TensorRT FP16 when engines exist, then ONNX
-    Runtime CUDA FP16. PyTorch requires explicit selection. The metric-depth
-    contract are identical across backends.
+    `backend="trt"` requires prepared TensorRT FP16 engines. `backend="torch"`
+    selects direct PyTorch inference.
     """
 
     def __init__(
@@ -372,8 +371,7 @@ class DepthEstimator:
         sensors_root: str | Path,
         device: str | torch.device = "cuda",
         base_cache_dir: str | Path | None = None,
-        backend: str = "auto",
-        artifact_root: str | Path | None = None,
+        backend: str = "trt",
     ):
         if not serials:
             raise ValueError("at least one sensor serial is required")
@@ -386,19 +384,15 @@ class DepthEstimator:
 
         from .backend import (
             _resolve_backend,
-            OnnxDepthBackend,
             TorchDepthBackend,
             TrtFP16DepthBackend,
         )
 
-        backend_name = _resolve_backend(backend, sensors_root, serials, artifact_root)
+        backend_name = _resolve_backend(backend)
         self._backend_name = backend_name
-        if backend in ("auto", "deployment_fp16"):
+        if backend_name == "trt":
             try:
-                self._backend = TrtFP16DepthBackend(
-                    serials, sensors_root, device, artifact_root=artifact_root,
-                    deployment_fp16=backend == "deployment_fp16",
-                )
+                self._backend = TrtFP16DepthBackend(serials, sensors_root, device)
             except torch.cuda.OutOfMemoryError as exc:
                 raise RuntimeError(
                     "DIGIT CUDA OOM during TensorRT startup; automatic fallback disabled"
@@ -411,19 +405,12 @@ class DepthEstimator:
                 raise RuntimeError(
                     f"DIGIT TensorRT FP16 startup failed: {exc}; automatic fallback disabled"
                 ) from exc
-            self._backend_name = "trt_fp16"
         elif backend_name == "torch":
             self._backend = TorchDepthBackend(
                 serials, sensors_root, device, base_cache_dir
             )
-        elif backend_name == "onnx":
-            self._backend = OnnxDepthBackend(serials, sensors_root, device)
         else:
-            # `auto` is a production alias for a prepared TensorRT FP16 engine;
-            # it never retries ONNX or PyTorch after an initialization failure.
-            self._backend = TrtFP16DepthBackend(
-                serials, sensors_root, device, artifact_root=artifact_root
-            )
+            raise AssertionError(f"unhandled depth backend: {backend_name}")
 
     def prepare(self, image: np.ndarray) -> DepthInput:
         """Prepare one BGR frame without touching the GPU."""

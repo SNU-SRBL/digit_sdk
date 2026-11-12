@@ -17,16 +17,6 @@ except ImportError:
     map_tactile_cpu_affinity = None
 
 
-_DEFAULT_TACTILE_AFFINITY = {
-    "camera_shm": [0, 1, 2, 3],
-    "pipeline_node": [4, 5, 10, 11],
-    "raw_publisher": [6, 7, 8, 9],
-    "surface_publisher": [6, 7, 8, 9],
-    "pointcloud_publisher": [6, 7, 8, 9],
-    "force_publisher": [6, 7, 8, 9],
-}
-
-
 def _list_to_affinity_string(cores: List[int]) -> str:
     if not cores:
         return ""
@@ -44,14 +34,16 @@ def _list_to_affinity_string(cores: List[int]) -> str:
 
 
 def _get_tactile_affinity(config_path: str | None = None) -> dict:
-    if map_tactile_cpu_affinity is not None:
-        try:
-            configured = map_tactile_cpu_affinity(config_path)
-            if configured:
-                return configured
-        except Exception:
-            pass
-    return dict(_DEFAULT_TACTILE_AFFINITY)
+    if not config_path:
+        return {}
+    if map_tactile_cpu_affinity is None:
+        raise RuntimeError(
+            "config_path requires core.config.config_mapper.map_tactile_cpu_affinity"
+        )
+    configured = map_tactile_cpu_affinity(config_path)
+    if not configured:
+        raise RuntimeError(f"no tactile CPU affinity configured in {config_path}")
+    return configured
 
 
 def _sensor_config(sensors_root: str, serial: str) -> dict:
@@ -74,8 +66,6 @@ def _owned_serials(context) -> List[str]:
             config = os.path.join(sensors_root, item, f"{item}.yaml")
             if os.path.isfile(config):
                 sensors.append(item)
-    if not sensors:
-        sensors = ["D21275", "D21273", "D21242", "D21119"]
     return sensors
 
 
@@ -105,6 +95,8 @@ def _serial_scoped_cleanup(serial: str) -> None:
 
 def launch_setup(context, *_args, **_kwargs):
     sensors = _owned_serials(context)
+    if not sensors:
+        raise RuntimeError("No registered DIGIT sensors found")
     for serial in sensors:
         _serial_scoped_cleanup(serial)
 
@@ -136,25 +128,22 @@ def launch_setup(context, *_args, **_kwargs):
     )
     capture_fps = LaunchConfiguration("capture_fps").perform(context).strip()
     config_path = LaunchConfiguration("config_path").perform(context).strip()
-    depth_backend = LaunchConfiguration("depth_backend").perform(context).strip()
-    artifact_root = LaunchConfiguration("artifact_root").perform(context).strip()
-
     affinity = _get_tactile_affinity(config_path or None)
-    camera_cores = affinity.get("camera_shm", [0, 1, 2, 3])
+    camera_cores = affinity.get("camera_shm", [])
     raw_cores = _list_to_affinity_string(
-        affinity.get("raw_publisher", [6, 7, 8, 9])
+        affinity.get("raw_publisher", [])
     )
     pipeline_cores = _list_to_affinity_string(
-        affinity.get("pipeline_node", [4, 5, 10, 11])
+        affinity.get("pipeline_node", [])
     )
     surface_cores = _list_to_affinity_string(
-        affinity.get("surface_publisher", [6, 7, 8, 9])
+        affinity.get("surface_publisher", [])
     )
     pointcloud_cores = _list_to_affinity_string(
-        affinity.get("pointcloud_publisher", [6, 7, 8, 9])
+        affinity.get("pointcloud_publisher", [])
     )
     force_cores = _list_to_affinity_string(
-        affinity.get("force_publisher", [6, 7, 8, 9])
+        affinity.get("force_publisher", [])
     )
     camera_executable = os.path.join(
         get_package_prefix("digit_sdk"), "lib", "digit_sdk", "camera_shm"
@@ -162,14 +151,10 @@ def launch_setup(context, *_args, **_kwargs):
     nodes = []
 
     for index, serial in enumerate(sensors):
-        core = camera_cores[index] if index < len(camera_cores) else index
-        camera_cmd = [
-            "taskset", "-c", str(core),
-            camera_executable,
-            "--serial", serial,
-            "--sensors-root", sensors_root,
-            "--cpu-affinity", str(core),
-        ]
+        camera_cmd = [camera_executable, "--serial", serial, "--sensors-root", sensors_root]
+        if index < len(camera_cores):
+            core = str(camera_cores[index])
+            camera_cmd = ["taskset", "-c", core, *camera_cmd, "--cpu-affinity", core]
         # Unset capture_fps keeps each sensor's YAML framerate.
         if capture_fps:
             camera_cmd += ["--capture-fps", capture_fps]
@@ -190,8 +175,6 @@ def launch_setup(context, *_args, **_kwargs):
                 "serials": sensors,
                 "sensors_root": sensors_root,
                 "model_device": model_device,
-                "depth_backend": depth_backend,
-                "artifact_root": artifact_root,
                 "depth_cutoff": depth_cutoff,
                 "rate": rate,
                 "cpu_affinity": pipeline_cores,
@@ -361,13 +344,6 @@ def generate_launch_description():
             "config_path",
             default_value="",
             description="Selected system config for tactile affinity",
-        ),
-        DeclareLaunchArgument("artifact_root", default_value="",
-                              description="Validated generated inference asset entry"),
-        DeclareLaunchArgument(
-            "depth_backend",
-            default_value="auto",
-            description="Depth-estimation backend passed to ProcessingEngine",
         ),
         OpaqueFunction(function=launch_setup),
     ])

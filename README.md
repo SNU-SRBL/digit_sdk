@@ -13,8 +13,8 @@ Depth uses the Tactile Transformer released with
 encoder is shared by the active sensor batch, while each sensor uses its own
 fine-tuned decoder. The custom calibration data combines sphere-indentation
 geometry inspired by [GS-SDK](https://github.com/joehjhuang/gs_sdk) with
-manually annotated real-world contacts. The calibration approach is also
-informed by [digit-depth](https://github.com/vocdex/digit-depth).
+manually annotated real-world contacts. The calibration approach is
+inspired by [digit-depth](https://github.com/vocdex/digit-depth).
 
 Force estimation is a separate, optional
 [Sparsh](https://github.com/facebookresearch/sparsh) pipeline.
@@ -78,22 +78,24 @@ supervision with manual real-contact support.
 - Python 3.12 or newer
 - NumPy `>=2.5.4,<3`
 - DIGIT tactile sensors at QVGA (`320×240`); the default capture rate is 30 Hz
-- CUDA-capable GPU recommended for production depth and force estimation
+- CUDA-capable GPU with TensorRT is required for production depth
 
-NumPy 2.5.4 requires Python 3.12 or newer. The supported baseline therefore
-targets Ubuntu 24.04 / ROS 2 Jazzy; the current Docker image already provides
-Python 3.12. Ubuntu 22.04 / ROS 2 Humble and Python 3.10–3.11 are not asserted
-as supported by this dependency baseline.
+NumPy 2.5.4 requires Python 3.12 or newer. The supported baseline targets
+Ubuntu 24.04 / ROS 2 Jazzy. Ubuntu 22.04 / ROS 2 Humble and Python 3.10–3.11
+are not asserted as supported by this dependency baseline.
 
 CPU depth inference is supported for development, but the multi-sensor rate
 target is evaluated on CUDA.
 
 ## Installation
 
+### Standalone SDK checkout
+
+For a standalone `digit_sdk` repository with ROS 2 Jazzy:
+
 ```bash
 git clone git@github.com:SNU-SRBL/digit_sdk.git
 cd digit_sdk
-
 python3 -m pip install -e .
 colcon build --packages-select digit_sdk --symlink-install
 source install/setup.bash
@@ -106,8 +108,7 @@ checkpoints alone are insufficient: the runtime also needs a compatible Sparsh
 source checkout at `sparsh-main/` in the `digit_sdk` root (preferred) or the
 launch working directory. Install the [upstream Sparsh dependencies](https://github.com/facebookresearch/sparsh#-installation-and-setup)
 in the Python environment that runs force estimation, then fetch the force
-checkpoints. The canonical Docker TensorRT depth setup does not require a
-separate `digit_sdk[gpu]` install.
+checkpoints.
 
 ```bash
 git clone https://github.com/facebookresearch/sparsh.git sparsh-main
@@ -119,17 +120,38 @@ The download is approximately `1.7 GB` and stores Sparsh models under
 `share/digit_sdk/models`; `models_root:=/absolute/path/to/models` overrides it
 when checkpoints are stored elsewhere.
 
-### Tactile depth base weights
+### TensorRT depth engines
 
-The Tactile Transformer base checkpoint is deliberately user-acquired: it is
-not included in this repository, and root setup does not clone a model
-repository or use Git LFS. On the first tactile training, evaluation, or
-PyTorch depth-runtime use, `huggingface_hub` resolves the pinned
-`suddhu/tactile_transformer` `dpt_real.p` artifact in its cache. Provide
-access to that artifact before using depth.
+Production inference defaults to `DepthEstimator(..., backend="trt")` and
+requires prepared TensorRT FP16 engines with FP32 inputs and outputs. From the
+SDK repository root, prepare engines for a one-sensor setup:
 
-The current interfaces do not define a repository-local manual placement path
-for the base checkpoint.
+```bash
+python3 -m digit_sdk.engine_cache \
+  --serials D21242 \
+  --sensors-root sensors
+```
+
+Pass every sensor serial that will be launched together as a comma-separated
+list; the example above selects only `D21242`. `--base-weights PATH` optionally
+selects a local base checkpoint. If omitted, the SDK downloads its pinned base
+checkpoint through Hugging Face Hub.
+
+The SDK stores engines under
+`${XDG_CACHE_HOME:-$HOME/.cache}/digit_sdk/engines/depth`.
+The engine identity includes hashes of each selected decoder and sensor YAML.
+After either changes, stop inference and run the preparation command again;
+preparation selects a new validated entry. Training does not rebuild engines
+automatically. Launch rejects a selected entry whose source hashes are stale.
+Unchanged inputs reuse the existing entry; old entries do not need manual
+deletion.
+
+For direct model-weight inference without TensorRT engines, select
+`DepthEstimator(..., backend="torch")` explicitly. Backend failures never
+switch to another backend automatically. ONNX is used to export graphs during
+TensorRT engine preparation; ONNX Runtime inference is not provided.
+This selector applies to the SDK Python API; it does not add a ROS launch
+parameter.
 
 ## Sensor registration
 
@@ -142,12 +164,12 @@ sensors/<serial>/model/depth/decoder.pth
 
 The YAML file defines the camera stream and sensor geometry. The calibration
 workflow produces the decoder and records `maximum_depth_mm` in that sensor's
-YAML. The decoder is a local, non-versioned production artifact. Calibrate and
-train one decoder for each physical sensor.
+YAML. Calibrate and train one decoder for each physical sensor.
 
 ## ROS 2 launch
 
-Launch all registered sensors:
+From the SDK ROS 2 workspace root, source its overlay and launch all registered
+sensors:
 
 ```bash
 source install/setup.bash
@@ -278,7 +300,6 @@ handling. The production depth path is provided by the ROS batch pipeline.
 | `ros2/` | Capture, batch inference, publishers, and launch files |
 | `calibration/` | Data collection, annotation, finalization, and decoder training |
 | `sensors/` | Per-sensor configuration, calibration datasets, and decoders |
-| `test/` | Production and regression tests |
 
 ## License
 

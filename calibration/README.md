@@ -244,8 +244,26 @@ python3 -m calibration.train_decoder --serial D21242
 
 This trains and selects one validation candidate, evaluates it once on the
 held-out test split, and prints both result sets. A rerun reuses the matching
-immutable test result. A passing decoder is written to `model/depth/`, and its
-maximum depth is recorded in the sensor YAML.
+immutable test result. The selected decoder is installed as
+`sensors/<serial>/model/depth/decoder.pth`, and its maximum depth is recorded
+in `sensors/<serial>/<serial>.yaml`.
+
+After training or changing a decoder or sensor YAML, stop DIGIT inference.
+From the SDK repository root, prepare engines for a one-sensor setup:
+
+```bash
+python3 -m digit_sdk.engine_cache \
+  --serials D21242 \
+  --sensors-root sensors
+```
+
+Pass all comma-separated sensor serials that will be launched together; the
+example above selects only `D21242`. Add `--base-weights PATH` only when using a
+local base checkpoint; otherwise the SDK resolves its pinned Hugging Face
+checkpoint. Then restart inference. Preparation creates/selects a new validated
+entry when decoder or YAML hashes change and reuses it for unchanged inputs.
+The runtime rejects stale selected inputs; old cache entries need no manual
+deletion.
 
 Then check settled live no-contact output and light, medium, and deep ball
 contact.

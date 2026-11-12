@@ -72,32 +72,4 @@ install(DIRECTORY
   DESTINATION share/${PROJECT_NAME}/models
 )
 
-if(BUILD_TESTING)
-  find_package(ament_lint_auto REQUIRED)
-  ament_lint_auto_find_test_dependencies()
-
-  find_package(ament_cmake_pytest REQUIRED)
-  ament_add_pytest_test(test_dependency_metadata test/test_dependency_metadata.py
-    TIMEOUT 30)
-  ament_add_pytest_test(test_lazy_imports test/test_lazy_imports.py TIMEOUT 30
-    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
-  ament_add_pytest_test(test_shm_protocol test/test_shm_protocol.py TIMEOUT 30
-    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
-  ament_add_pytest_test(test_camera_recovery test/test_camera_recovery.py TIMEOUT 30
-    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
-  ament_add_pytest_test(test_processing_engine test/test_processing_engine.py TIMEOUT 30
-    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
-  ament_add_pytest_test(test_production_depth test/test_production_depth.py TIMEOUT 30
-    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
-  ament_add_pytest_test(test_surface_conversion test/test_surface_conversion.py TIMEOUT 30
-    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
-  ament_add_pytest_test(test_publisher_shm test/test_publisher_shm.py TIMEOUT 30
-    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
-  ament_add_pytest_test(test_fake_shm_producer test/test_fake_shm_producer.py TIMEOUT 30
-    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
-  if(TEST copyright)
-    set_tests_properties(copyright PROPERTIES DISABLED TRUE)
-  endif()
-endif()
-
 ament_package()

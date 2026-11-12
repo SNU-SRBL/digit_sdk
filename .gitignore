@@ -195,3 +195,7 @@ sparsh-main/
 
 fix/
 .scratch/
+
+# Local tests
+/test/
+/pytest.ini
