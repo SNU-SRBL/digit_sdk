@@ -23,14 +23,22 @@ Readers accept a copied frame only when generation is unchanged and even.
 """
 
 import argparse
+import math
 import os
 import signal
 import sys
 import time
 from multiprocessing import shared_memory
 
+import numpy as np
+
 from digit_sdk.camera import Camera
-from digit_sdk.shm_protocol import CAMERA_HEADER_SIZE, write_camera_frame
+from digit_sdk.shm_protocol import (
+    CAMERA_HEADER_SIZE,
+    open_shared_memory,
+    write_camera_frame,
+)
+from digit_sdk.utils import load_config
 
 SHM_HEADER = CAMERA_HEADER_SIZE
 STARTUP_CONNECT_TIMEOUT_S = 30.0
@@ -48,11 +56,6 @@ def _parse_affinity(spec: str):
         else:
             cores.add(int(part))
     return cores
-
-
-def shm_size_for(camera: Camera) -> int:
-    """Compute SHM block size from camera resolution."""
-    return SHM_HEADER + camera.raw_imgh * camera.raw_imgw * 3
 
 
 def connect_with_retry(
@@ -87,26 +90,70 @@ def run(
     sensors_root: str,
     verbose: bool = False,
     capture_fps: float = None,
+    mock: bool = False,
 ):
     """Run the main capture loop; writes frames to shared memory."""
     shm_name = f"tactile_{serial}"
 
-    # Create camera first — SHM size depends on resolution
-    camera = Camera(serial=serial, sensors_root=sensors_root, framerate=capture_fps)
-    connect_with_retry(camera, verbose=verbose)
+    if mock:
+        config = load_config(serial=serial, sensors_root=sensors_root)
+        dimensions = [
+            config.get("raw_imgh"), config.get("raw_imgw"),
+            config.get("imgh"), config.get("imgw"),
+        ]
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value <= 0
+            for value in dimensions
+        ):
+            raise ValueError(f"invalid mock camera dimensions in {serial} YAML")
+        height, width = dimensions[:2]
+        if dimensions[2] > dimensions[3]:
+            height, width = width, height
+        fps = float(
+            config["framerate"] if capture_fps is None else capture_fps
+        )
+        camera = None
+    else:
+        # Create camera first — SHM size depends on resolution
+        camera = Camera(
+            serial=serial, sensors_root=sensors_root, framerate=capture_fps
+        )
+        connect_with_retry(camera, verbose=verbose)
+        height, width = camera.raw_imgh, camera.raw_imgw
+        fps = camera.framerate
+    if not math.isfinite(float(fps)) or float(fps) <= 0:
+        if camera is not None:
+            camera.release()
+        raise ValueError("capture FPS must be finite and positive")
 
-    # Clean up stale shm if any
-    try:
-        stale = shared_memory.SharedMemory(name=shm_name, create=False)
-        stale.close()
-        stale.unlink()
-        if verbose:
-            print(f"Unlinked stale shared memory '{shm_name}'")
-    except FileNotFoundError:
-        pass
+    if mock:
+        try:
+            stale = open_shared_memory(shm_name)
+        except FileNotFoundError:
+            pass
+        else:
+            stale.close()
+            raise RuntimeError(
+                f"mock capture refuses existing shared memory '{shm_name}'"
+            )
+    else:
+        # Real capture retains the existing stale-block recovery behavior.
+        try:
+            stale = shared_memory.SharedMemory(name=shm_name, create=False)
+            stale.close()
+            stale.unlink()
+            if verbose:
+                print(f"Unlinked stale shared memory '{shm_name}'")
+        except FileNotFoundError:
+            pass
 
     shm = shared_memory.SharedMemory(
-        name=shm_name, create=True, size=shm_size_for(camera))
+        name=shm_name,
+        create=True,
+        size=SHM_HEADER + height * width * 3,
+    )
 
     running = True
 
@@ -122,44 +169,57 @@ def run(
     buf = shm.buf
 
     if verbose:
-        print(f"Camera {serial}: device={camera.device} "
-              f"id={camera.dev_id}", flush=True)
+        if mock:
+            print(f"Camera {serial}: synthetic source {width}x{height}", flush=True)
+        else:
+            print(f"Camera {serial}: device={camera.device} "
+                  f"id={camera.dev_id}", flush=True)
 
-    TARGET_DT = 1.0 / camera.framerate
+    target_dt = 1.0 / fps
 
-    while running:
-        t0 = time.monotonic()
-        frame = camera.get_image()
-        if frame is None:
-            # Recovery or corruption — wait a bit before retry
-            time.sleep(0.005)
-            continue
+    try:
+        if mock:
+            yy, xx = np.indices((height, width))
+            checker = ((xx // 16 + yy // 16) % 2) * 48
+            base = (checker + (xx * 3 + yy * 5) % 160).astype(np.uint8)
 
-        # Store BGR directly (raw_bridge needs BGR, processing_engine expects BGR)
-        bgr = frame
-        h, w = bgr.shape[:2]
-        # ROS headers require Unix-epoch time. Monotonic time is only suitable
-        # for local interval measurement and must never be published as a stamp.
-        ts_ns = time.time_ns()
+        while running:
+            t0 = time.monotonic()
+            if mock:
+                bgr = np.stack(
+                    (base, np.roll(base, seq % width, axis=1), base), axis=-1
+                )
+            else:
+                frame = camera.get_image()
+                if frame is None:
+                    # Recovery or corruption — wait a bit before retry
+                    time.sleep(0.005)
+                    continue
+                # Store BGR directly (raw_bridge needs BGR, processing_engine expects BGR)
+                bgr = frame
+            # ROS headers require Unix-epoch time. Monotonic time is only suitable
+            # for local interval measurement and must never be published as a stamp.
+            ts_ns = time.time_ns()
 
-        generation = write_camera_frame(
-            buf,
-            generation=generation,
-            sequence=seq,
-            timestamp_ns=ts_ns,
-            image=bgr,
-        )
-        seq += 1
+            generation = write_camera_frame(
+                buf,
+                generation=generation,
+                sequence=seq,
+                timestamp_ns=ts_ns,
+                image=bgr,
+            )
+            seq += 1
 
-        # Pace at 60 Hz to avoid USB bus starvation
-        elapsed = time.monotonic() - t0
-        if elapsed < TARGET_DT:
-            time.sleep(TARGET_DT - elapsed)
-
-    # Clean up
-    camera.release()
-    shm.close()
-    shm.unlink()
+            # Pace at the configured capture rate.
+            elapsed = time.monotonic() - t0
+            if elapsed < target_dt:
+                time.sleep(target_dt - elapsed)
+    finally:
+        # Clean up only the shared-memory block this process created.
+        if camera is not None:
+            camera.release()
+        shm.close()
+        shm.unlink()
     if verbose:
         print(f"Camera {serial}: shut down", flush=True)
 
@@ -176,6 +236,8 @@ def main():
                         help='CPU core affinity (e.g. "0-3" or "0,2,4")')
     parser.add_argument('--capture-fps', type=float, default=None,
                         help='Override sensor YAML capture FPS (unset keeps YAML)')
+    parser.add_argument('--mock', action='store_true',
+                        help='Write synthetic frames without opening a camera')
     args = parser.parse_args()
 
     if args.cpu_affinity:
@@ -185,19 +247,11 @@ def main():
 
     try:
         run(serial=args.serial, sensors_root=args.sensors_root,
-            verbose=args.verbose, capture_fps=args.capture_fps)
+            verbose=args.verbose, capture_fps=args.capture_fps, mock=args.mock)
     except KeyboardInterrupt:
         return
     except Exception as e:
         print(f"FATAL: {e}", file=sys.stderr, flush=True)
-        # Clean up shm on fatal error
-        try:
-            tmp = shared_memory.SharedMemory(
-                name=f"tactile_{args.serial}", create=False)
-            tmp.close()
-            tmp.unlink()
-        except Exception:
-            pass
         sys.exit(1)
 
 

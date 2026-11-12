@@ -94,11 +94,30 @@ def _serial_scoped_cleanup(serial: str) -> None:
 
 
 def launch_setup(context, *_args, **_kwargs):
+    capture_mode = LaunchConfiguration("capture_mode").perform(context)
+    if capture_mode not in {"real", "mock"}:
+        raise RuntimeError("capture_mode must be 'real' or 'mock'")
     sensors = _owned_serials(context)
     if not sensors:
         raise RuntimeError("No registered DIGIT sensors found")
-    for serial in sensors:
-        _serial_scoped_cleanup(serial)
+    if capture_mode == "mock":
+        existing_shms = [
+            path
+            for serial in sensors
+            for path in (
+                f"/dev/shm/tactile_{serial}",
+                f"/dev/shm/tactile_{serial}_surface",
+            )
+            if os.path.exists(path)
+        ]
+        if existing_shms:
+            raise RuntimeError(
+                "mock DIGIT capture refuses existing shared memory: "
+                + ", ".join(existing_shms)
+            )
+    else:
+        for serial in sensors:
+            _serial_scoped_cleanup(serial)
 
     sensors_root = LaunchConfiguration("sensors_root").perform(context)
     model_device = LaunchConfiguration("model_device").perform(context)
@@ -152,6 +171,8 @@ def launch_setup(context, *_args, **_kwargs):
 
     for index, serial in enumerate(sensors):
         camera_cmd = [camera_executable, "--serial", serial, "--sensors-root", sensors_root]
+        if capture_mode == "mock":
+            camera_cmd.append("--mock")
         if index < len(camera_cores):
             core = str(camera_cores[index])
             camera_cmd = ["taskset", "-c", core, *camera_cmd, "--cpu-affinity", core]
@@ -268,6 +289,11 @@ def generate_launch_description():
             "sensors_root",
             default_value=default_root,
             description="Root directory for sensor configuration and depth models",
+        ),
+        DeclareLaunchArgument(
+            "capture_mode",
+            default_value="real",
+            description="Frame source: real DIGIT camera or synthetic mock",
         ),
         DeclareLaunchArgument(
             "serials",
