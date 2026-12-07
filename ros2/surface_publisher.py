@@ -12,9 +12,10 @@ import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy._rclpy_pybind11 import RCLError
 from sensor_msgs.msg import Image, PointCloud2, PointField
+from std_msgs.msg import Float64MultiArray
 
 from digit_sdk.depth_geometry import depth_to_pointcloud
 from digit_sdk.publisher_shm import (
@@ -30,12 +31,28 @@ _BE_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
     durability=DurabilityPolicy.VOLATILE,
 )
+_CALIBRATION_QOS = QoSProfile(
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+)
 
 
 def _set_stamp(stamp, timestamp_ns: int) -> None:
     seconds, nanoseconds = divmod(int(timestamp_ns), 1_000_000_000)
     stamp.sec = seconds
     stamp.nanosec = nanoseconds
+
+
+def calibration_from_scalar(ppmm):
+    """Build equal-axis calibration from DIGIT's existing scalar PPMM."""
+    ppmm = float(ppmm)
+    if not np.isfinite(ppmm) or ppmm <= 0:
+        raise ValueError("positive finite ppmm is required for depth calibration")
+    message = Float64MultiArray()
+    message.data = [ppmm, ppmm]
+    return message
 
 
 class SurfacePublisher(Node):
@@ -53,6 +70,7 @@ class SurfacePublisher(Node):
         self.declare_parameter("color_pointcloud_with_force", False)
         self.declare_parameter("shm_connect_timeout", 10.0)
         self.declare_parameter("ppmm", 0.0)
+        self.declare_parameter("calibration_topic", "")
         self.declare_parameter("point_sample_mm", 0.2)
 
         serial = self.get_parameter("serial").value
@@ -69,6 +87,9 @@ class SurfacePublisher(Node):
             self.get_parameter("color_pointcloud_with_force").value
         )
         self._ppmm = float(self.get_parameter("ppmm").value)
+        calibration_topic = str(
+            self.get_parameter("calibration_topic").value
+        ).strip()
         self._point_sample_mm = float(
             self.get_parameter("point_sample_mm").value
         )
@@ -81,12 +102,20 @@ class SurfacePublisher(Node):
             raise ValueError("serial parameter is required")
         if not self._publish_depth and not self._publish_pointcloud:
             raise ValueError("at least one surface output must be enabled")
-        if self._publish_pointcloud and self._ppmm <= 0:
-            raise ValueError("positive ppmm is required for point-cloud output")
+        if self._publish_depth and (not np.isfinite(self._ppmm) or self._ppmm <= 0):
+            raise ValueError("positive finite ppmm is required for depth calibration")
+        if self._publish_pointcloud and (
+            not np.isfinite(self._ppmm) or self._ppmm <= 0
+        ):
+            raise ValueError(
+                "positive finite ppmm is required for point-cloud output"
+            )
         if poll_oversample <= 0:
             raise ValueError("poll_oversample must be positive")
 
         self._serial = serial
+        self._calibration_topic = calibration_topic or f"tactile/{serial}/calibration"
+        self._calibration_published = False
         self._last_depth_seq = -1
         self._last_pointcloud_seq = -1
         self._last_fresh = time.monotonic()
@@ -98,6 +127,12 @@ class SurfacePublisher(Node):
 
         self._pub_depth = (
             self.create_publisher(Image, f"tactile/{serial}/depth", _BE_QOS)
+            if self._publish_depth else None
+        )
+        self._pub_calibration = (
+            self.create_publisher(
+                Float64MultiArray, self._calibration_topic, _CALIBRATION_QOS
+            )
             if self._publish_depth else None
         )
         self._pub_pc = (
@@ -168,6 +203,9 @@ class SurfacePublisher(Node):
         self._last_depth_seq = snapshot.sequence
         frame_id = f"tactile_{self._serial}_depth_frame"
         height, width = snapshot.depth.shape
+        if height <= 0 or width <= 0:
+            self.get_logger().error("Rejecting depth with empty image dimensions")
+            return
         depth_m = np.ascontiguousarray(snapshot.depth / 1000.0, dtype=np.float32)
         message = Image()
         message.height = height
@@ -179,6 +217,13 @@ class SurfacePublisher(Node):
         message.header.frame_id = frame_id
         _set_stamp(message.header.stamp, snapshot.timestamp_ns)
         try:
+            if (
+                self._pub_calibration is not None
+                and not self._calibration_published
+            ):
+                calibration = calibration_from_scalar(self._ppmm)
+                self._pub_calibration.publish(calibration)
+                self._calibration_published = True
             self._pub_depth.publish(message)
         except RCLError:
             if rclpy.ok():
@@ -291,6 +336,7 @@ class SurfacePublisher(Node):
         self._shm = fresh
         self._last_depth_seq = -1
         self._last_pointcloud_seq = -1
+        self._calibration_published = False
         self._last_fresh = time.monotonic()
         self.get_logger().warn(f"Reattached surface SHM {name}")
 

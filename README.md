@@ -198,6 +198,23 @@ ros2 launch digit_sdk multi_sensor_tactile_streamer.launch.py \
 | `/tactile/{serial}/depth` | `sensor_msgs/Image` (`32FC1`) | FIR-filtered, cutoff-processed depth in metres |
 | `/tactile/{serial}/pointcloud` | `sensor_msgs/PointCloud2` | XYZ in metres from the latest depth generation |
 
+### Tactile calibration metadata
+
+The configured calibration topic publishes one `std_msgs/msg/Float64MultiArray`
+with exactly two finite positive values in `data`: `[ppmm_x, ppmm_y]`. Use
+reliable, transient-local, keep-last-1 QoS. The publisher owns the association
+between this topic and its sensor.
+
+The SDK reads the existing scalar `ppmm` from each
+`sensors/D#####/D#####.yaml` file and publishes `[ppmm, ppmm]`. Keep the YAML
+format unchanged. The SDK does not recompute or rescale calibration. Other
+sensor publishers may send unequal axis values.
+
+Depth and point cloud use meters. Depth-derived planar XYZ uses the respective
+axis density for X/Y and applies the existing negative-Z convention once:
+`Z_m=-depth_m`. There is no `ppmm_z` or second depth scale. A consumer of
+already calibrated XYZ needs no PPMM.
+
 ### Launch parameters
 
 | Parameter | Default | Description |

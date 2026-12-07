@@ -1,6 +1,7 @@
 """Launch isolated capture/publish processes and one batched depth pipeline."""
 
 import os
+import json
 import subprocess
 from typing import List
 
@@ -142,6 +143,9 @@ def launch_setup(context, *_args, **_kwargs):
     point_sample_mm = float(
         LaunchConfiguration("point_sample_mm").perform(context)
     )
+    calibration_topics = json.loads(
+        LaunchConfiguration("calibration_topics").perform(context) or "{}"
+    )
     shm_connect_timeout = float(
         LaunchConfiguration("shm_connect_timeout").perform(context)
     )
@@ -264,6 +268,9 @@ def launch_setup(context, *_args, **_kwargs):
                     ),
                     "shm_connect_timeout": shm_connect_timeout,
                     "ppmm": float(config.get("ppmm", 0.0)),
+                    "calibration_topic": calibration_topics.get(
+                        serial, f"tactile/{serial}/calibration"
+                    ),
                     "point_sample_mm": point_sample_mm,
                 }],
             ))
@@ -355,6 +362,11 @@ def generate_launch_description():
             "point_sample_mm",
             default_value="0.2",
             description="Point-cloud sample spacing in mm; 0 requests every pixel",
+        ),
+        DeclareLaunchArgument(
+            "calibration_topics",
+            default_value="{}",
+            description="JSON map from tactile serial to calibration topic",
         ),
         DeclareLaunchArgument(
             "shm_connect_timeout",
